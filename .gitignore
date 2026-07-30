@@ -1,0 +1,6 @@
+disk-audit-output/
+disk-audit-history/
+*.local.json
+.tmp/
+tests/.tmp/
+.tools/

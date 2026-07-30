@@ -1,0 +1,4 @@
+interface:
+  display_name: "Windows Disk Auditor"
+  short_description: "Evidence-driven Windows disk audits with approval gates"
+  default_prompt: "Use $audit-windows-disk to deeply audit my Windows system drive and present numbered cleanup candidates without deleting anything."
