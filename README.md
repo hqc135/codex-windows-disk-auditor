@@ -64,7 +64,7 @@ Quarterly mode hashes only large same-size candidates. It does not hash every fi
 ## Safety model
 
 - Scheduled audits are report-only.
-- Scans do not read document contents.
+- Ordinary scans read metadata. Quarterly duplicate detection reads candidate file contents locally to compute hashes.
 - Junctions, symbolic links, and other reparse points are not traversed.
 - System storage such as WinSxS, Installer, DriverStore, restore points, page files, and VHDX files is reported as structural storage.
 - Cleanup requires a current manifest, `approved: true` per item, a dry run, and an explicit execution interlock.

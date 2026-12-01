@@ -7,6 +7,8 @@ param(
     [Parameter()]
     [string]$OutputPath,
 
+    [string]$DryRunPath,
+
     [Parameter()]
     [switch]$Execute,
 
@@ -31,19 +33,37 @@ function Get-OptionalProperty {
     return $Default
 }
 
-function Get-LogicalSize {
-    param(
-        [Parameter(Mandatory)][string]$Path,
-        [Parameter(Mandatory)][ValidateSet('file', 'directory')][string]$Kind
-    )
+if (-not ('DiskAudit.FileIdentity' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'FileIdentity.cs') }
 
-    if ($Kind -eq 'file') {
-        return [long](Get-Item -LiteralPath $Path -Force).Length
+function Get-TargetState {
+    param([IO.FileSystemInfo]$RootItem)
+    $pending = [Collections.Generic.Stack[IO.FileSystemInfo]]::new()
+    $pending.Push($RootItem)
+    $rows = [Collections.Generic.List[string]]::new()
+    $entries = [Collections.Generic.List[object]]::new()
+    $bytes = [long]0
+    while ($pending.Count) {
+        $entry = $pending.Pop()
+        $identity = [DiskAudit.FileIdentity]::Read($entry.FullName)
+        $length = 0
+        if ($entry -is [IO.DirectoryInfo]) {
+            foreach ($child in $entry.EnumerateFileSystemInfos()) { $pending.Push($child) }
+        } else {
+            $length = $entry.Length
+            $bytes += $length
+        }
+        $entries.Add([pscustomobject]@{
+            Path = $entry.FullName
+            Key = $identity.Key
+            Directory = $entry -is [IO.DirectoryInfo]
+            Length = $length
+            WriteTime = $entry.LastWriteTimeUtc.ToFileTimeUtc()
+        })
+        $rows.Add("$($entry.FullName)|$($identity.Key)|$length|$($entry.LastWriteTimeUtc.Ticks)|$($entry.Attributes)")
     }
-
-    $measure = Get-ChildItem -LiteralPath $Path -Force -File -Recurse -ErrorAction SilentlyContinue |
-        Measure-Object Length -Sum
-    return [long]$measure.Sum
+    $rows.Sort([StringComparer]::Ordinal)
+    $data = [Text.Encoding]::UTF8.GetBytes(($rows -join "`n"))
+    [pscustomobject]@{ Entries = $entries; Bytes = $bytes; Digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data)) }
 }
 
 function Test-ReparseInAncestry {
@@ -116,7 +136,10 @@ function Test-ProtectedTarget {
 
 $manifestFull = (Resolve-Path -LiteralPath $ManifestPath).Path
 $startedUtc = [DateTime]::UtcNow
-$manifest = Get-Content -LiteralPath $manifestFull -Raw | ConvertFrom-Json
+$manifestBytes = [IO.File]::ReadAllBytes($manifestFull)
+$manifestDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($manifestBytes))
+$manifest = [Text.Encoding]::UTF8.GetString($manifestBytes).TrimStart([char]0xFEFF) | ConvertFrom-Json
+if (-not (Get-OptionalProperty $manifest 'reportId')) { throw 'Missing reportId.' }
 if ((Get-OptionalProperty -Object $manifest -Name 'schemaVersion') -ne 1) {
     throw 'Unsupported or missing cleanup manifest schemaVersion.'
 }
@@ -130,8 +153,16 @@ if ($Execute -and $ApprovalToken -cne 'APPROVE_EXACT_TARGETS') {
     throw 'Execution requires -ApprovalToken APPROVE_EXACT_TARGETS.'
 }
 
+if ($Execute) {
+    if (-not $DryRunPath) { throw 'Supply the successful preflight report with -DryRunPath.' }
+    $receipt = Get-Content -Raw -LiteralPath $DryRunPath | ConvertFrom-Json
+    if ($receipt.Mode -cne 'dry-run' -or $receipt.ManifestDigest -cne $manifestDigest -or
+        $receipt.ReportId -cne $manifest.reportId -or $receipt.Items.Count -ne $items.Count -or
+        @($receipt.Items | Where-Object Status -ne 'DryRunReady').Count) { throw 'Preflight does not match this manifest.' }
+}
+
 if (-not $OutputPath) {
-    $stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
+    $stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ')
     $OutputPath = Join-Path (Split-Path -Parent $manifestFull) "cleanup-$stamp.json"
 }
 $outputFull = [IO.Path]::GetFullPath($OutputPath)
@@ -176,16 +207,17 @@ foreach ($drive in Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -Erro
 $results = [Collections.Generic.List[object]]::new()
 foreach ($item in $items) {
     $id = [string](Get-OptionalProperty -Object $item -Name 'id' -Default '[missing]')
-    $approved = [bool](Get-OptionalProperty -Object $item -Name 'approved' -Default $false)
+    $approved = (Get-OptionalProperty -Object $item -Name 'approved' -Default $false)
     $path = [string](Get-OptionalProperty -Object $item -Name 'path' -Default '')
     $kind = [string](Get-OptionalProperty -Object $item -Name 'kind' -Default '')
     $status = 'Rejected'
     $reason = $null
+    $state = $null
     $measuredBytes = $null
     $lastWriteUtc = $null
 
     try {
-        if (-not $approved) {
+        if ($approved -isnot [bool] -or -not $approved) {
             throw 'Item is not approved.'
         }
         if ($kind -notin @('file', 'directory')) {
@@ -219,6 +251,7 @@ foreach ($item in $items) {
 
         $lastWriteUtc = $targetItem.LastWriteTimeUtc.ToString('o')
         $expectedLastWrite = Get-OptionalProperty -Object $item -Name 'expectedLastWriteUtc'
+        if (-not $expectedLastWrite) { throw "Missing expectedLastWriteUtc." }
         if ($expectedLastWrite) {
             $expectedDate = if ($expectedLastWrite -is [DateTime]) {
                 $expectedLastWrite.ToUniversalTime()
@@ -229,19 +262,21 @@ foreach ($item in $items) {
                     [Globalization.DateTimeStyles]::RoundtripKind
                 ).ToUniversalTime()
             }
-            if ([math]::Abs(($targetItem.LastWriteTimeUtc - $expectedDate).TotalSeconds) -gt 2) {
+            if ($targetItem.LastWriteTimeUtc.Ticks -ne $expectedDate.Ticks) {
                 throw 'Target last-write time changed after approval.'
             }
         }
 
-        $measuredBytes = Get-LogicalSize -Path $fullPath -Kind $kind
+        $state = Get-TargetState $targetItem
+        $measuredBytes = $state.Bytes
         $expectedBytesValue = Get-OptionalProperty -Object $item -Name 'expectedLogicalBytes'
-        if ($null -ne $expectedBytesValue) {
-            $expectedBytes = [long]$expectedBytesValue
-            $tolerance = [math]::Max(10MB, [math]::Abs($expectedBytes) * 0.05)
-            if ([math]::Abs($measuredBytes - $expectedBytes) -gt $tolerance) {
-                throw 'Target size changed materially after approval.'
-            }
+        if ($null -eq $expectedBytesValue -or $measuredBytes -ne [long]$expectedBytesValue) {
+            throw 'Target size differs or expectedLogicalBytes is missing.'
+        }
+        if ($id -eq '[missing]' -or [string]::IsNullOrWhiteSpace($id)) { throw 'Missing item ID.' }
+        if ($Execute) {
+            $prior = @($receipt.Items | Where-Object { $_.Id -ceq $id -and $_.Path -ceq $path })
+            if ($prior.Count -ne 1 -or $prior[0].Digest -cne $state.Digest) { throw 'Target changed since preflight.' }
         }
 
         $pathPrefix = $fullPath.TrimEnd('\') + '\'
@@ -260,10 +295,11 @@ foreach ($item in $items) {
         $reason = 'All manifest and safety checks passed.'
 
         if ($Execute -and $PSCmdlet.ShouldProcess($fullPath, "Delete approved $kind")) {
-            if ($kind -eq 'file') {
-                [IO.File]::Delete($fullPath)
-            } else {
-                [IO.Directory]::Delete($fullPath, $true)
+            # Reverse parent-before-child inventory order. Never enumerate new children for deletion.
+            for ($index = $state.Entries.Count - 1; $index -ge 0; $index--) {
+                $entry = $state.Entries[$index]
+                if (Test-ReparseInAncestry -Path $entry.Path) { throw 'Entry ancestry changed.' }
+                [DiskAudit.FileIdentity]::DeleteReviewed($entry.Path, $entry.Key, $entry.Directory, $entry.Length, $entry.WriteTime)
             }
             if (Test-Path -LiteralPath $fullPath) {
                 throw 'Delete returned but the target still exists.'
@@ -282,6 +318,7 @@ foreach ($item in $items) {
         Kind = $kind
         Status = $status
         Reason = $reason
+        Digest = if ($state) { $state.Digest } else { $null }
         MeasuredLogicalBytes = $measuredBytes
         LastWriteUtc = $lastWriteUtc
     })
@@ -306,6 +343,7 @@ $driveChanges = @(
 
 $result = [pscustomobject]@{
     SchemaVersion = 1
+    ManifestDigest = $manifestDigest
     ManifestPath = $manifestFull
     ReportId = Get-OptionalProperty -Object $manifest -Name 'reportId'
     Mode = if ($Execute) { 'execute' } else { 'dry-run' }

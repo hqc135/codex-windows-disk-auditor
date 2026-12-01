@@ -37,7 +37,7 @@ For a non-system synthetic tree or test fixture, add `-SkipSystemContext`.
 ## Safety rules
 
 - Treat every scheduled run as read-only. A schedule may generate reports and request approval; it must not clean automatically.
-- Do not read document contents. Collect filesystem metadata and hash only large duplicate candidates.
+- Ordinary scans collect metadata. Quarterly duplicate detection reads large same-size candidates locally to hash them.
 - Do not follow reparse points, junctions, or symbolic links during recursive scans.
 - Never infer approval from frustration, low free space, or prior cleanups. Require exact item IDs for the current report.
 - Never delete a drive root, volume mount point, user profile root, Windows root, Program Files root, ProgramData root, or an unresolved path.
@@ -61,7 +61,7 @@ Read `references/windows-storage.md` when interpreting Windows-specific stores. 
 
 ## Recurring audits
 
-For monthly automation, retain compact snapshots for 12 months and alert on:
+Use a dedicated history directory. Report owned snapshots older than 12 months for explicit cleanup approval. Leave unrelated and unverified history files alone. Label missing baselines as first observed, and disclose skipped links, errors and partial coverage. Alert on:
 
 - less than 30 GiB free;
 - a directory growing by more than 2 GiB;

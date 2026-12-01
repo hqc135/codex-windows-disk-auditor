@@ -15,7 +15,7 @@ function Assert-True {
 }
 
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$testRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '.tmp'))
+$testRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot ('.tmp-' + [guid]::NewGuid())))
 $expectedPrefix = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\') + '\'
 if (-not $testRoot.StartsWith($expectedPrefix, [StringComparison]::OrdinalIgnoreCase)) {
     throw "Test path safety check failed: $testRoot"
@@ -45,6 +45,13 @@ try {
     $compareScript = Join-Path $repoRoot 'skills\audit-windows-disk\scripts\Compare-DiskAuditSnapshots.ps1'
     $cleanupScript = Join-Path $repoRoot 'skills\audit-windows-disk\scripts\Invoke-ApprovedCleanup.ps1'
 
+    [void](New-Item -ItemType Directory -Path $history -Force)
+    $foreign = Join-Path $history 'snapshot-foreign.json'
+    [IO.File]::WriteAllText($foreign, '{}')
+    [IO.File]::SetLastWriteTimeUtc($foreign, [DateTime]::UtcNow.AddYears(-2))
+    [void](New-Item -ItemType HardLink -Path (Join-Path $data 'alias.bin') -Target (Join-Path $data 'duplicate-a.bin'))
+    $junction = Join-Path $fixture 'linked-data'
+    [void](New-Item -ItemType Junction -Path $junction -Target $data)
     $first = & $auditScript `
         -Root $fixture `
         -OutputDirectory $output `
@@ -71,6 +78,10 @@ try {
         -SkipSystemContext
     Assert-True (Test-Path -LiteralPath $second.ResultPath) 'second audit result should exist'
 
+    $report = Get-Content -Raw -LiteralPath $first.ResultPath | ConvertFrom-Json
+    Assert-True ($report.Summary.ReparsePointsSkipped -eq 1) 'junction must be skipped'
+    Assert-True ($report.DuplicateGroups[0].Copies -eq 2) 'hard links must count once'
+    Assert-True (Test-Path -LiteralPath $foreign) 'retain foreign old snapshot'
     $comparisonPath = Join-Path $output 'comparison.json'
     $comparison = & $compareScript `
         -CurrentSnapshot $second.SnapshotPath `
@@ -80,7 +91,10 @@ try {
         -FileGrowthAlertBytes 1MB
     Assert-True (Test-Path -LiteralPath $comparison.OutputPath) 'comparison should exist'
     Assert-True ($comparison.DirectoryAlerts -gt 0) 'directory growth should trigger an alert'
-    Assert-True ($comparison.FileAlerts -gt 0) 'file growth should trigger an alert'
+    Assert-True ($comparison.FileAlerts -eq 0) 'first observation must not cause a growth alert'
+    $diff = Get-Content -Raw -LiteralPath $comparisonPath | ConvertFrom-Json
+    $newFile = $diff.LargestFileGrowth | Where-Object Path -like '*growth.bin'
+    Assert-True ($newFile.FirstObserved -and $null -eq $newFile.GrowthBytes) 'missing baseline means unknown growth'
 
     $deleteTarget = Join-Path $fixture 'delete-me'
     [void](New-Item -ItemType Directory -Path $deleteTarget)
@@ -116,9 +130,39 @@ try {
     Assert-True ($dryRun.DryRunReady -eq 1) "approved target should pass dry-run. Result: $dryRunDetails"
     Assert-True (Test-Path -LiteralPath $deleteTarget) 'dry-run must not delete the target'
 
+    $falseManifest = Join-Path $testRoot 'false.json'
+    $manifest.items[0].approved = 'false'
+    $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $falseManifest
+    $rejected = & $cleanupScript -ManifestPath $falseManifest
+    Assert-True ($rejected.RejectedOrFailed -eq 1) 'string false must be rejected'
+
+    # Native disposition must preserve unreviewed additions, even after inventory.
+    $lateDir = [IO.Directory]::CreateDirectory((Join-Path $fixture 'late-child-test'))
+    $key = [DiskAudit.FileIdentity]::Read($lateDir.FullName).Key
+    $lateFile = Join-Path $lateDir.FullName 'new.txt'
+    [IO.File]::WriteAllText($lateFile, 'created after preflight')
+    $blocked = $false
+    try { [DiskAudit.FileIdentity]::DeleteReviewed($lateDir.FullName, $key, $true, 0, 0) }
+    catch { $blocked = $true }
+    Assert-True ($blocked -and (Test-Path -LiteralPath $lateFile)) 'late child must survive deletion'
+
+    $receipt = Join-Path $output 'dry-run.json'
+    $child = Join-Path $deleteTarget 'cache.tmp'
+    $oldTime = [IO.File]::GetLastWriteTimeUtc($child)
+    [IO.File]::SetLastWriteTimeUtc($child, $oldTime.AddDays(-1))
+    # Supply a deterministic process inventory only inside the synthetic test scope.
+    function Get-Process {
+        [CmdletBinding()]
+        param()
+        Microsoft.PowerShell.Management\Get-Process -Id $PID
+    }
+    $changed = & $cleanupScript -ManifestPath $manifestPath -DryRunPath $receipt -Execute -ApprovalToken APPROVE_EXACT_TARGETS -Confirm:$false
+    Assert-True ($changed.RejectedOrFailed -eq 1 -and (Test-Path -LiteralPath $child)) 'nested changes must invalidate preflight'
+    [IO.File]::SetLastWriteTimeUtc($child, $oldTime)
     $execution = & $cleanupScript `
         -ManifestPath $manifestPath `
         -OutputPath (Join-Path $output 'execute.json') `
+        -DryRunPath $receipt `
         -Execute `
         -ApprovalToken 'APPROVE_EXACT_TARGETS' `
         -Confirm:$false

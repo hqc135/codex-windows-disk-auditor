@@ -49,10 +49,10 @@ Use `null` when allocated size cannot be measured. Do not present logical size a
 
 Paths must be absolute, literal paths without wildcards. `kind` must be `file` or `directory`. The executor rejects broad protected roots even when listed as approved.
 
-Always run without `-Execute` first. Execution additionally requires:
+Use PowerShell 7.2 or later. Run preflight with `-OutputPath .\dry-run.json`. Store the receipt and manifest in a trusted local directory. Use a fresh output path for each run. Approval requires a JSON boolean, item ID, report ID, exact size and UTC write time. Execution rechecks file identity and directory membership against the receipt. Execution additionally requires:
 
 ```powershell
--Execute -ApprovalToken APPROVE_EXACT_TARGETS
+-Execute -DryRunPath .\dry-run.json -ApprovalToken APPROVE_EXACT_TARGETS
 ```
 
 The token is a deliberate command-line interlock, not a substitute for user approval.

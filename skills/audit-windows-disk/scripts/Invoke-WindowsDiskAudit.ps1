@@ -157,7 +157,14 @@ $directoryAllocated = [Collections.Generic.Dictionary[string,long]]::new([String
 $directoryFiles = [Collections.Generic.Dictionary[string,long]]::new([StringComparer]::OrdinalIgnoreCase)
 $extensionStats = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
 $stack = [Collections.Generic.Stack[string]]::new()
+$ancestor = [IO.DirectoryInfo]::new($rootResolved)
+while ($ancestor) {
+    if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked scan root: $ancestor" }
+    $ancestor = $ancestor.Parent
+}
 $stack.Push($rootResolved)
+$skippedLinks = 0
+$errorCount = 0
 
 $largeFiles = [Collections.Generic.List[object]]::new()
 $reparsePoints = [Collections.Generic.List[object]]::new()
@@ -174,7 +181,7 @@ $staleBeforeUtc = [DateTime]::UtcNow.AddDays(-$StaleDays)
 
 $enumerationOptions = [IO.EnumerationOptions]::new()
 $enumerationOptions.AttributesToSkip = [IO.FileAttributes]0
-$enumerationOptions.IgnoreInaccessible = $true
+$enumerationOptions.IgnoreInaccessible = $false
 $enumerationOptions.RecurseSubdirectories = $false
 $enumerationOptions.ReturnSpecialDirectories = $false
 
@@ -188,17 +195,18 @@ while ($stack.Count -gt 0) {
         foreach ($entry in $entries) {
             try {
                 $isReparse = ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0
-                if ($entry -is [IO.DirectoryInfo]) {
-                    if ($isReparse) {
-                        if ($reparsePoints.Count -lt 500) {
-                            $reparsePoints.Add([pscustomobject]@{
-                                Path = $entry.FullName
-                                DisplayPath = Convert-ToDisplayPath $entry.FullName
-                                LastWriteUtc = $entry.LastWriteTimeUtc.ToString('o')
-                            })
-                        }
-                        continue
+                if ($isReparse) {
+                    $skippedLinks++
+                    if ($reparsePoints.Count -lt 500) {
+                        $reparsePoints.Add([pscustomobject]@{
+                            Path = $entry.FullName
+                            DisplayPath = Convert-ToDisplayPath $entry.FullName
+                            LastWriteUtc = $entry.LastWriteTimeUtc.ToString('o')
+                        })
                     }
+                    continue
+                }
+                if ($entry -is [IO.DirectoryInfo]) {
                     $stack.Push($entry.FullName)
                     continue
                 }
@@ -262,6 +270,7 @@ while ($stack.Count -gt 0) {
                     })
                 }
             } catch {
+                $errorCount++
                 if ($scanErrors.Count -lt 500) {
                     $scanErrors.Add([pscustomobject]@{
                         Path = $entry.FullName
@@ -271,6 +280,7 @@ while ($stack.Count -gt 0) {
             }
         }
     } catch {
+        $errorCount++
         if ($scanErrors.Count -lt 500) {
             $scanErrors.Add([pscustomobject]@{
                 Path = $directoryPath
@@ -300,19 +310,25 @@ $topExtensions = @($extensionStats.Values | Sort-Object LogicalBytes -Descending
 
 $duplicateGroups = @()
 if ($Quarterly) {
+    if (-not ('DiskAudit.FileIdentity' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'FileIdentity.cs') }
     $sameSizeGroups = @($largeFiles | Group-Object LogicalBytes | Where-Object Count -gt 1)
     $duplicateRows = [Collections.Generic.List[object]]::new()
     foreach ($sizeGroup in $sameSizeGroups) {
         foreach ($file in $sizeGroup.Group) {
             try {
+                $identity = [DiskAudit.FileIdentity]::Read($file.Path)
                 $hash = (Get-FileHash -LiteralPath $file.Path -Algorithm SHA256).Hash
                 $duplicateRows.Add([pscustomobject]@{
+                    Identity = $identity.Key
+                    LinkCount = $identity.Links
+                    AllocatedBytes = $file.AllocatedBytes
                     Hash = $hash
                     Path = $file.Path
                     DisplayPath = $file.DisplayPath
                     LogicalBytes = $file.LogicalBytes
                 })
             } catch {
+                $errorCount++
                 if ($scanErrors.Count -lt 500) {
                     $scanErrors.Add([pscustomobject]@{
                         Path = $file.Path
@@ -328,11 +344,21 @@ if ($Quarterly) {
             Group-Object Hash |
             Where-Object Count -gt 1 |
             ForEach-Object {
+                $independent = @($_.Group | Group-Object Identity)
+                if ($independent.Count -lt 2) { return }
+                # Keep one independent copy. Only count measured single-link files.
+                $sizes = @($independent | ForEach-Object {
+                    $copy = $_.Group[0]
+                    if ($copy.LinkCount -eq 1) { $copy.AllocatedBytes } else { 0 }
+                })
+                $estimate = if ($MeasureAllocatedSize -and @($_.Group | Where-Object { $null -eq $_.AllocatedBytes }).Count -eq 0) {
+                    ($sizes | Sort-Object -Descending | Select-Object -SkipLast 1 | Measure-Object -Sum).Sum
+                }
                 [pscustomobject]@{
                     Hash = $_.Name
-                    Copies = $_.Count
+                    Copies = $independent.Count
                     LogicalBytesEach = [long]$_.Group[0].LogicalBytes
-                    PotentialDuplicateBytes = [long](($_.Count - 1) * $_.Group[0].LogicalBytes)
+                    PotentialDuplicateBytes = $estimate
                     Files = @($_.Group | Select-Object Path, DisplayPath)
                 }
             } |
@@ -403,8 +429,9 @@ $snapshot = [pscustomobject]@{
     DirectoryCount = $directoryCount
     LogicalBytes = $logicalTotal
     AllocatedBytes = if ($MeasureAllocatedSize) { $allocatedTotal } else { $null }
+    Producer = 'codex-windows-disk-auditor'
     Directories = $snapshotDirectories
-    LargeFiles = @($topFiles)
+    LargeFiles = @($largeFiles)
 }
 $snapshot | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $snapshotPath -Encoding UTF8
 
@@ -420,6 +447,16 @@ if (-not $SkipSystemContext -and $env:SystemDrive) {
     }
 }
 
+# Retention is advisory. A matching filename alone does not establish ownership.
+$expiredSnapshots = @(foreach ($old in Get-ChildItem -LiteralPath $historyFull -Filter 'snapshot-*.json' -File) {
+    if ($old.LastWriteTimeUtc -ge $startedUtc.AddMonths(-12) -or
+        ($old.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+    try {
+        $header = Get-Content -Raw -LiteralPath $old.FullName | ConvertFrom-Json -AsHashtable
+        if ($header.Producer -ceq 'codex-windows-disk-auditor' -and $header.Root -eq $rootResolved -and
+            $header.AuditId -ceq ($old.BaseName -replace '^snapshot-', 'audit-')) { $old.FullName }
+    } catch { continue }
+})
 $result = [pscustomobject]@{
     SchemaVersion = 1
     AuditId = $auditId
@@ -444,9 +481,12 @@ $result = [pscustomobject]@{
         AllocatedMeasurementFailures = $allocatedFailures
         StaleFileCount = $staleFileCount
         StaleLogicalBytes = $staleLogicalBytes
-        ReparsePointsSkipped = $reparsePoints.Count
+        ReparsePointsSkipped = $skippedLinks
+        ScanErrorCount = $errorCount
+        CoverageIncomplete = ($errorCount -gt 0 -or $allocatedFailures -gt 0)
         RecordedErrors = $scanErrors.Count
     }
+    ExpiredSnapshotCandidates = $expiredSnapshots
     TopDirectories = $topDirectories
     TopFiles = $topFiles
     TopExtensions = $topExtensions
@@ -458,13 +498,6 @@ $result = [pscustomobject]@{
     SystemContextPath = $systemContextPath
 }
 $result | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $resultPath -Encoding UTF8
-
-$historyCutoff = [DateTime]::UtcNow.AddMonths(-12)
-Get-ChildItem -LiteralPath $historyFull -Filter 'snapshot-*.json' -File -ErrorAction SilentlyContinue |
-    Where-Object LastWriteTimeUtc -lt $historyCutoff |
-    ForEach-Object {
-        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
-    }
 
 [pscustomobject]@{
     AuditId = $auditId

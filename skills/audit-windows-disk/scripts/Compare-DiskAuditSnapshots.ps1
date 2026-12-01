@@ -51,12 +51,12 @@ foreach ($directory in @($previous.Directories)) {
 
 $directoryChanges = @(
     foreach ($directory in @($current.Directories)) {
-        $previousBytes = [long]0
+        $previousBytes = $null
         $isNew = -not $previousDirectories.ContainsKey($directory.Path)
         if (-not $isNew) {
             $previousBytes = [long]$previousDirectories[$directory.Path].LogicalBytes
         }
-        $growth = [long]$directory.LogicalBytes - $previousBytes
+        $growth = if (-not $isNew) { [long]$directory.LogicalBytes - $previousBytes }
         [pscustomobject]@{
             Path = $directory.Path
             DisplayPath = $directory.DisplayPath
@@ -66,8 +66,8 @@ $directoryChanges = @(
             GrowthPercent = if ($previousBytes -gt 0) {
                 [math]::Round(($growth / $previousBytes) * 100, 1)
             } else { $null }
-            IsNew = $isNew
-            Alert = $growth -ge $DirectoryGrowthAlertBytes
+            FirstObserved = $isNew
+            Alert = -not $isNew -and $growth -ge $DirectoryGrowthAlertBytes
         }
     }
 )
@@ -79,12 +79,12 @@ foreach ($file in @($previous.LargeFiles)) {
 
 $fileChanges = @(
     foreach ($file in @($current.LargeFiles)) {
-        $previousBytes = [long]0
+        $previousBytes = $null
         $isNew = -not $previousFiles.ContainsKey($file.Path)
         if (-not $isNew) {
             $previousBytes = [long]$previousFiles[$file.Path].LogicalBytes
         }
-        $growth = [long]$file.LogicalBytes - $previousBytes
+        $growth = if (-not $isNew) { [long]$file.LogicalBytes - $previousBytes }
         [pscustomobject]@{
             Path = $file.Path
             DisplayPath = $file.DisplayPath
@@ -94,8 +94,8 @@ $fileChanges = @(
             GrowthPercent = if ($previousBytes -gt 0) {
                 [math]::Round(($growth / $previousBytes) * 100, 1)
             } else { $null }
-            IsNew = $isNew
-            Alert = $growth -ge $FileGrowthAlertBytes
+            FirstObserved = $isNew
+            Alert = -not $isNew -and $growth -ge $FileGrowthAlertBytes
         }
     }
 )
