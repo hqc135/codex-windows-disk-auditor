@@ -269,7 +269,7 @@ $result = [pscustomobject]@{
     Docker = $docker
 }
 
-$result | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $outputFull -Encoding UTF8
+$result | ConvertTo-Json -Depth 12 | Out-File -NoClobber -LiteralPath $outputFull -Encoding UTF8
 
 [pscustomobject]@{
     OutputPath = $outputFull

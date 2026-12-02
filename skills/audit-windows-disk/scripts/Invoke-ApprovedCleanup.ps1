@@ -204,156 +204,163 @@ foreach ($drive in Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -Erro
     $freeBefore[$drive.DeviceID] = [long]$drive.FreeSpace
 }
 
-$results = [Collections.Generic.List[object]]::new()
-foreach ($item in $items) {
-    $id = [string](Get-OptionalProperty -Object $item -Name 'id' -Default '[missing]')
-    $approved = (Get-OptionalProperty -Object $item -Name 'approved' -Default $false)
-    $path = [string](Get-OptionalProperty -Object $item -Name 'path' -Default '')
-    $kind = [string](Get-OptionalProperty -Object $item -Name 'kind' -Default '')
-    $status = 'Rejected'
-    $reason = $null
-    $state = $null
-    $measuredBytes = $null
-    $lastWriteUtc = $null
+# Reserve and hold the receipt destination before performing any deletions.
+$outputStream = [IO.File]::Open($outputFull, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+try {
+    $results = [Collections.Generic.List[object]]::new()
+    foreach ($item in $items) {
+        $id = [string](Get-OptionalProperty -Object $item -Name 'id' -Default '[missing]')
+        $approved = (Get-OptionalProperty -Object $item -Name 'approved' -Default $false)
+        $path = [string](Get-OptionalProperty -Object $item -Name 'path' -Default '')
+        $kind = [string](Get-OptionalProperty -Object $item -Name 'kind' -Default '')
+        $status = 'Rejected'
+        $reason = $null
+        $state = $null
+        $measuredBytes = $null
+        $lastWriteUtc = $null
 
-    try {
-        if ($approved -isnot [bool] -or -not $approved) {
-            throw 'Item is not approved.'
-        }
-        if ($kind -notin @('file', 'directory')) {
-            throw "Unsupported kind '$kind'."
-        }
-        if ([string]::IsNullOrWhiteSpace($path) -or -not [IO.Path]::IsPathRooted($path)) {
-            throw 'Path must be absolute.'
-        }
-        if ([Management.Automation.WildcardPattern]::ContainsWildcardCharacters($path)) {
-            throw 'Wildcards are not allowed.'
-        }
-
-        $fullPath = [IO.Path]::GetFullPath($path)
-        if (-not (Test-Path -LiteralPath $fullPath)) {
-            throw 'Target no longer exists.'
-        }
-        if (Test-ProtectedTarget -Path $fullPath) {
-            throw 'Target is a protected root or critical system tree.'
-        }
-        if (Test-ReparseInAncestry -Path $fullPath) {
-            throw 'Target or an ancestor is a reparse point.'
-        }
-
-        $targetItem = Get-Item -LiteralPath $fullPath -Force
-        if ($kind -eq 'file' -and $targetItem.PSIsContainer) {
-            throw 'Manifest kind is file but target is a directory.'
-        }
-        if ($kind -eq 'directory' -and -not $targetItem.PSIsContainer) {
-            throw 'Manifest kind is directory but target is a file.'
-        }
-
-        $lastWriteUtc = $targetItem.LastWriteTimeUtc.ToString('o')
-        $expectedLastWrite = Get-OptionalProperty -Object $item -Name 'expectedLastWriteUtc'
-        if (-not $expectedLastWrite) { throw "Missing expectedLastWriteUtc." }
-        if ($expectedLastWrite) {
-            $expectedDate = if ($expectedLastWrite -is [DateTime]) {
-                $expectedLastWrite.ToUniversalTime()
-            } else {
-                [DateTime]::Parse(
-                    [string]$expectedLastWrite,
-                    [Globalization.CultureInfo]::InvariantCulture,
-                    [Globalization.DateTimeStyles]::RoundtripKind
-                ).ToUniversalTime()
+        try {
+            if ($approved -isnot [bool] -or -not $approved) {
+                throw 'Item is not approved.'
             }
-            if ($targetItem.LastWriteTimeUtc.Ticks -ne $expectedDate.Ticks) {
-                throw 'Target last-write time changed after approval.'
+            if ($kind -notin @('file', 'directory')) {
+                throw "Unsupported kind '$kind'."
             }
-        }
+            if ([string]::IsNullOrWhiteSpace($path) -or -not [IO.Path]::IsPathRooted($path)) {
+                throw 'Path must be absolute.'
+            }
+            if ([Management.Automation.WildcardPattern]::ContainsWildcardCharacters($path)) {
+                throw 'Wildcards are not allowed.'
+            }
 
-        $state = Get-TargetState $targetItem
-        $measuredBytes = $state.Bytes
-        $expectedBytesValue = Get-OptionalProperty -Object $item -Name 'expectedLogicalBytes'
-        if ($null -eq $expectedBytesValue -or $measuredBytes -ne [long]$expectedBytesValue) {
-            throw 'Target size differs or expectedLogicalBytes is missing.'
-        }
-        if ($id -eq '[missing]' -or [string]::IsNullOrWhiteSpace($id)) { throw 'Missing item ID.' }
-        if ($Execute) {
-            $prior = @($receipt.Items | Where-Object { $_.Id -ceq $id -and $_.Path -ceq $path })
-            if ($prior.Count -ne 1 -or $prior[0].Digest -cne $state.Digest) { throw 'Target changed since preflight.' }
-        }
+            $fullPath = [IO.Path]::GetFullPath($path)
+            if (-not (Test-Path -LiteralPath $fullPath)) {
+                throw 'Target no longer exists.'
+            }
+            if (Test-ProtectedTarget -Path $fullPath) {
+                throw 'Target is a protected root or critical system tree.'
+            }
+            if (Test-ReparseInAncestry -Path $fullPath) {
+                throw 'Target or an ancestor is a reparse point.'
+            }
 
-        $pathPrefix = $fullPath.TrimEnd('\') + '\'
-        $owningProcesses = @(
-            $processExecutables |
-                Where-Object {
-                    $_.Path.Equals($fullPath, [StringComparison]::OrdinalIgnoreCase) -or
-                    $_.Path.StartsWith($pathPrefix, [StringComparison]::OrdinalIgnoreCase)
+            $targetItem = Get-Item -LiteralPath $fullPath -Force
+            if ($kind -eq 'file' -and $targetItem.PSIsContainer) {
+                throw 'Manifest kind is file but target is a directory.'
+            }
+            if ($kind -eq 'directory' -and -not $targetItem.PSIsContainer) {
+                throw 'Manifest kind is directory but target is a file.'
+            }
+
+            $lastWriteUtc = $targetItem.LastWriteTimeUtc.ToString('o')
+            $expectedLastWrite = Get-OptionalProperty -Object $item -Name 'expectedLastWriteUtc'
+            if (-not $expectedLastWrite) { throw "Missing expectedLastWriteUtc." }
+            if ($expectedLastWrite) {
+                $expectedDate = if ($expectedLastWrite -is [DateTime]) {
+                    $expectedLastWrite.ToUniversalTime()
+                } else {
+                    [DateTime]::Parse(
+                        [string]$expectedLastWrite,
+                        [Globalization.CultureInfo]::InvariantCulture,
+                        [Globalization.DateTimeStyles]::RoundtripKind
+                    ).ToUniversalTime()
                 }
-        )
-        if ($owningProcesses.Count -gt 0) {
-            throw "An executable inside the target is active: $($owningProcesses.ProcessName -join ', ')."
+                if ($targetItem.LastWriteTimeUtc.Ticks -ne $expectedDate.Ticks) {
+                    throw 'Target last-write time changed after approval.'
+                }
+            }
+
+            $state = Get-TargetState $targetItem
+            $measuredBytes = $state.Bytes
+            $expectedBytesValue = Get-OptionalProperty -Object $item -Name 'expectedLogicalBytes'
+            if ($null -eq $expectedBytesValue -or $measuredBytes -ne [long]$expectedBytesValue) {
+                throw 'Target size differs or expectedLogicalBytes is missing.'
+            }
+            if ($id -eq '[missing]' -or [string]::IsNullOrWhiteSpace($id)) { throw 'Missing item ID.' }
+            if ($Execute) {
+                $prior = @($receipt.Items | Where-Object { $_.Id -ceq $id -and $_.Path -ceq $path })
+                if ($prior.Count -ne 1 -or $prior[0].Digest -cne $state.Digest) { throw 'Target changed since preflight.' }
+            }
+
+            $pathPrefix = $fullPath.TrimEnd('\') + '\'
+            $owningProcesses = @(
+                $processExecutables |
+                    Where-Object {
+                        $_.Path.Equals($fullPath, [StringComparison]::OrdinalIgnoreCase) -or
+                        $_.Path.StartsWith($pathPrefix, [StringComparison]::OrdinalIgnoreCase)
+                    }
+            )
+            if ($owningProcesses.Count -gt 0) {
+                throw "An executable inside the target is active: $($owningProcesses.ProcessName -join ', ')."
+            }
+
+            $status = if ($Execute) { 'ReadyToExecute' } else { 'DryRunReady' }
+            $reason = 'All manifest and safety checks passed.'
+
+            if ($Execute -and $PSCmdlet.ShouldProcess($fullPath, "Delete approved $kind")) {
+                # Reverse parent-before-child inventory order. Never enumerate new children for deletion.
+                for ($index = $state.Entries.Count - 1; $index -ge 0; $index--) {
+                    $entry = $state.Entries[$index]
+                    if (Test-ReparseInAncestry -Path $entry.Path) { throw 'Entry ancestry changed.' }
+                    [DiskAudit.FileIdentity]::DeleteReviewed($entry.Path, $entry.Key, $entry.Directory, $entry.Length, $entry.WriteTime)
+                }
+                if (Test-Path -LiteralPath $fullPath) {
+                    throw 'Delete returned but the target still exists.'
+                }
+                $status = 'Deleted'
+                $reason = 'Exact approved target deleted.'
+            }
+        } catch {
+            $status = if ($Execute) { 'Failed' } else { 'Rejected' }
+            $reason = $_.Exception.Message
         }
 
-        $status = if ($Execute) { 'ReadyToExecute' } else { 'DryRunReady' }
-        $reason = 'All manifest and safety checks passed.'
-
-        if ($Execute -and $PSCmdlet.ShouldProcess($fullPath, "Delete approved $kind")) {
-            # Reverse parent-before-child inventory order. Never enumerate new children for deletion.
-            for ($index = $state.Entries.Count - 1; $index -ge 0; $index--) {
-                $entry = $state.Entries[$index]
-                if (Test-ReparseInAncestry -Path $entry.Path) { throw 'Entry ancestry changed.' }
-                [DiskAudit.FileIdentity]::DeleteReviewed($entry.Path, $entry.Key, $entry.Directory, $entry.Length, $entry.WriteTime)
-            }
-            if (Test-Path -LiteralPath $fullPath) {
-                throw 'Delete returned but the target still exists.'
-            }
-            $status = 'Deleted'
-            $reason = 'Exact approved target deleted.'
-        }
-    } catch {
-        $status = if ($Execute) { 'Failed' } else { 'Rejected' }
-        $reason = $_.Exception.Message
+        $results.Add([pscustomobject]@{
+            Id = $id
+            Path = $path
+            Kind = $kind
+            Status = $status
+            Reason = $reason
+            Digest = if ($state) { $state.Digest } else { $null }
+            MeasuredLogicalBytes = $measuredBytes
+            LastWriteUtc = $lastWriteUtc
+        })
     }
 
-    $results.Add([pscustomobject]@{
-        Id = $id
-        Path = $path
-        Kind = $kind
-        Status = $status
-        Reason = $reason
-        Digest = if ($state) { $state.Digest } else { $null }
-        MeasuredLogicalBytes = $measuredBytes
-        LastWriteUtc = $lastWriteUtc
-    })
-}
-
-$freeAfter = @{}
-foreach ($drive in Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue) {
-    $freeAfter[$drive.DeviceID] = [long]$drive.FreeSpace
-}
-$driveChanges = @(
-    foreach ($deviceId in $freeAfter.Keys) {
-        [pscustomobject]@{
-            DeviceId = $deviceId
-            FreeBeforeBytes = if ($freeBefore.ContainsKey($deviceId)) { $freeBefore[$deviceId] } else { $null }
-            FreeAfterBytes = $freeAfter[$deviceId]
-            ChangeBytes = if ($freeBefore.ContainsKey($deviceId)) {
-                [long]$freeAfter[$deviceId] - [long]$freeBefore[$deviceId]
-            } else { $null }
-        }
+    $freeAfter = @{}
+    foreach ($drive in Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue) {
+        $freeAfter[$drive.DeviceID] = [long]$drive.FreeSpace
     }
-)
+    $driveChanges = @(
+        foreach ($deviceId in $freeAfter.Keys) {
+            [pscustomobject]@{
+                DeviceId = $deviceId
+                FreeBeforeBytes = if ($freeBefore.ContainsKey($deviceId)) { $freeBefore[$deviceId] } else { $null }
+                FreeAfterBytes = $freeAfter[$deviceId]
+                ChangeBytes = if ($freeBefore.ContainsKey($deviceId)) {
+                    [long]$freeAfter[$deviceId] - [long]$freeBefore[$deviceId]
+                } else { $null }
+            }
+        }
+    )
 
-$result = [pscustomobject]@{
-    SchemaVersion = 1
-    ManifestDigest = $manifestDigest
-    ManifestPath = $manifestFull
-    ReportId = Get-OptionalProperty -Object $manifest -Name 'reportId'
-    Mode = if ($Execute) { 'execute' } else { 'dry-run' }
-    StartedUtc = $startedUtc.ToString('o')
-    FinishedUtc = [DateTime]::UtcNow.ToString('o')
-    Items = @($results)
-    DriveChanges = $driveChanges
-    BusyServicingProcesses = $busyProcesses
+    $result = [pscustomobject]@{
+        SchemaVersion = 1
+        ManifestDigest = $manifestDigest
+        ManifestPath = $manifestFull
+        ReportId = Get-OptionalProperty -Object $manifest -Name 'reportId'
+        Mode = if ($Execute) { 'execute' } else { 'dry-run' }
+        StartedUtc = $startedUtc.ToString('o')
+        FinishedUtc = [DateTime]::UtcNow.ToString('o')
+        Items = @($results)
+        DriveChanges = $driveChanges
+        BusyServicingProcesses = $busyProcesses
+    }
+    $data = [Text.Encoding]::UTF8.GetBytes(($result | ConvertTo-Json -Depth 8))
+    $outputStream.Write($data, 0, $data.Length)
+} finally {
+    $outputStream.Dispose()
 }
-$result | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $outputFull -Encoding UTF8
 
 [pscustomobject]@{
     OutputPath = $outputFull

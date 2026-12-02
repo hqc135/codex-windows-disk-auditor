@@ -21,22 +21,27 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $currentFull = (Resolve-Path -LiteralPath $CurrentSnapshot).Path
-if (-not $PreviousSnapshot) {
-    $historyDirectory = Split-Path -Parent $currentFull
-    $previousCandidate = Get-ChildItem -LiteralPath $historyDirectory -Filter 'snapshot-*.json' -File |
-        Where-Object FullName -ne $currentFull |
-        Sort-Object LastWriteTimeUtc -Descending |
-        Select-Object -First 1
-    if (-not $previousCandidate) {
-        throw 'No previous snapshot was found.'
-    }
-    $PreviousSnapshot = $previousCandidate.FullName
-}
-
-$previousFull = (Resolve-Path -LiteralPath $PreviousSnapshot).Path
 $current = Get-Content -LiteralPath $currentFull -Raw | ConvertFrom-Json
-$previous = Get-Content -LiteralPath $previousFull -Raw | ConvertFrom-Json
-
+$currentTime = [DateTimeOffset]$current.CreatedUtc
+if ($PreviousSnapshot) {
+    $previous = Get-Content -LiteralPath $PreviousSnapshot -Raw | ConvertFrom-Json
+} else {
+    $previous = $null
+    $historyDirectory = Split-Path -Parent $currentFull
+    foreach ($entry in Get-ChildItem -LiteralPath $historyDirectory -Filter 'snapshot-*.json' -File) {
+        if ($entry.FullName -eq $currentFull -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        try {
+            $candidate = Get-Content -LiteralPath $entry.FullName -Raw | ConvertFrom-Json
+            if ($candidate.SchemaVersion -ne 1 -or $candidate.Root -ne $current.Root) { continue }
+            $time = [DateTimeOffset]$candidate.CreatedUtc
+            if ($time -lt $currentTime -and ($null -eq $previous -or $time -gt [DateTimeOffset]$previous.CreatedUtc)) {
+                $previous = $candidate
+            }
+        } catch { continue }
+    }
+    if ($null -eq $previous) { throw 'No earlier snapshot for this root was found.' }
+}
+if ([DateTimeOffset]$previous.CreatedUtc -ge $currentTime) { throw 'Baseline must predate the current snapshot.' }
 if ($current.SchemaVersion -ne 1 -or $previous.SchemaVersion -ne 1) {
     throw 'Unsupported snapshot schema version.'
 }
@@ -137,14 +142,14 @@ $result = [pscustomobject]@{
 }
 
 if (-not $OutputPath) {
-    $OutputPath = Join-Path (Split-Path -Parent $currentFull) "comparison-$($previous.AuditId)-to-$($current.AuditId).json"
+    $OutputPath = Join-Path (Split-Path -Parent $currentFull) "comparison-$([guid]::NewGuid()).json"
 }
 $outputFull = [IO.Path]::GetFullPath($OutputPath)
 $outputParent = Split-Path -Parent $outputFull
 if ($outputParent) {
     [void](New-Item -ItemType Directory -Path $outputParent -Force)
 }
-$result | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $outputFull -Encoding UTF8
+$result | ConvertTo-Json -Depth 8 | Out-File -NoClobber -LiteralPath $outputFull -Encoding UTF8
 
 [pscustomobject]@{
     OutputPath = $outputFull

@@ -96,6 +96,18 @@ try {
     $newFile = $diff.LargestFileGrowth | Where-Object Path -like '*growth.bin'
     Assert-True ($newFile.FirstObserved -and $null -eq $newFile.GrowthBytes) 'missing baseline means unknown growth'
 
+    $future = Get-Content -Raw -LiteralPath $second.SnapshotPath | ConvertFrom-Json
+    $future.CreatedUtc = [DateTime]::UtcNow.AddDays(1).ToString('o')
+    $future | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $history 'snapshot-future.json')
+    $auto = & $compareScript -CurrentSnapshot $second.SnapshotPath
+    $autoReport = Get-Content -Raw -LiteralPath $auto.OutputPath | ConvertFrom-Json
+    Assert-True ($autoReport.PreviousAuditId -eq $first.AuditId) 'automatic baseline must be earlier and match root'
+    $before = (Get-FileHash -LiteralPath $first.SnapshotPath).Hash
+    $blocked = $false
+    try { & $compareScript -CurrentSnapshot $second.SnapshotPath -OutputPath $first.SnapshotPath }
+    catch { $blocked = $true }
+    Assert-True ($blocked -and (Get-FileHash -LiteralPath $first.SnapshotPath).Hash -eq $before) 'comparison must preserve existing files'
+
     $deleteTarget = Join-Path $fixture 'delete-me'
     [void](New-Item -ItemType Directory -Path $deleteTarget)
     [IO.File]::WriteAllText((Join-Path $deleteTarget 'cache.tmp'), 'disposable')
@@ -159,6 +171,11 @@ try {
     $changed = & $cleanupScript -ManifestPath $manifestPath -DryRunPath $receipt -Execute -ApprovalToken APPROVE_EXACT_TARGETS -Confirm:$false
     Assert-True ($changed.RejectedOrFailed -eq 1 -and (Test-Path -LiteralPath $child)) 'nested changes must invalidate preflight'
     [IO.File]::SetLastWriteTimeUtc($child, $oldTime)
+    $blocked = $false
+    try {
+        & $cleanupScript -ManifestPath $manifestPath -DryRunPath $receipt -OutputPath $manifestPath -Execute -ApprovalToken APPROVE_EXACT_TARGETS -Confirm:$false
+    } catch { $blocked = $true }
+    Assert-True ($blocked -and (Test-Path -LiteralPath $child)) 'output collision must stop execution before deletion'
     $execution = & $cleanupScript `
         -ManifestPath $manifestPath `
         -OutputPath (Join-Path $output 'execute.json') `

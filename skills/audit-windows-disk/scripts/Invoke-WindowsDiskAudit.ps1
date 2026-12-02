@@ -404,7 +404,7 @@ if ($rootObject.PSDrive) {
     }
 }
 
-$timestamp = $startedUtc.ToString('yyyyMMddTHHmmssfffZ')
+$timestamp = $startedUtc.ToString('yyyyMMddTHHmmssfffZ') + '-' + [Guid]::NewGuid().ToString('N')
 $auditId = "audit-$timestamp"
 $snapshotPath = Join-Path $historyFull "snapshot-$timestamp.json"
 $resultPath = Join-Path $outputFull "$auditId.json"
@@ -433,7 +433,7 @@ $snapshot = [pscustomobject]@{
     Directories = $snapshotDirectories
     LargeFiles = @($largeFiles)
 }
-$snapshot | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $snapshotPath -Encoding UTF8
+$snapshot | ConvertTo-Json -Depth 8 | Out-File -NoClobber -LiteralPath $snapshotPath -Encoding UTF8
 
 $systemContextPath = $null
 if (-not $SkipSystemContext -and $env:SystemDrive) {
@@ -497,7 +497,7 @@ $result = [pscustomobject]@{
     SnapshotPath = $snapshotPath
     SystemContextPath = $systemContextPath
 }
-$result | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $resultPath -Encoding UTF8
+$result | ConvertTo-Json -Depth 10 | Out-File -NoClobber -LiteralPath $resultPath -Encoding UTF8
 
 [pscustomobject]@{
     AuditId = $auditId
