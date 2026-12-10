@@ -56,3 +56,5 @@ Use PowerShell 7.2 or later. Run preflight with `-OutputPath .\dry-run.json`. St
 ```
 
 The token is a deliberate command-line interlock, not a substitute for user approval.
+
+If deletion stops after removing some entries, the receipt records `PartiallyDeleted`, `DeletedEntryCount`, and the exact `CompletedPaths`. Inspect what remains and prepare a new manifest and preflight before retrying.

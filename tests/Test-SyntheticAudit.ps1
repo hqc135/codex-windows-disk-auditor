@@ -201,6 +201,40 @@ try {
     Assert-True ($execution.Deleted -eq 1) 'approved exact target should be deleted'
     Assert-True (-not (Test-Path -LiteralPath $deleteTarget)) 'deleted target must be absent'
 
+    $partialDir = [IO.Directory]::CreateDirectory((Join-Path $fixture 'partial'))
+    foreach ($name in 'one.tmp', 'two.tmp') {
+        [IO.File]::WriteAllText((Join-Path $partialDir.FullName $name), 'x')
+    }
+    $files = @($partialDir.GetFiles())
+    $partialManifest = Join-Path $testRoot 'partial-manifest.json'
+    $item = $manifest.items[0]
+    $item.approved = $true
+    $item.path = $partialDir.FullName
+    $item.expectedLogicalBytes = 2
+    $item.expectedLastWriteUtc = [IO.Directory]::GetLastWriteTimeUtc($item.path).ToString('o')
+    $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $partialManifest
+    $preview = & $cleanupScript -ManifestPath $partialManifest
+    $lock = [IO.File]::OpenRead($files[1].FullName)
+    try {
+        $partial = & $cleanupScript -ManifestPath $partialManifest -DryRunPath $preview.OutputPath -Execute -ApprovalToken APPROVE_EXACT_TARGETS -Confirm:$false
+    } finally { $lock.Dispose() }
+    $outcome = (Get-Content -Raw -LiteralPath $partial.OutputPath | ConvertFrom-Json).Items[0]
+    Assert-True ($partial.RejectedOrFailed -eq 1 -and $outcome.Status -eq 'PartiallyDeleted') 'partial deletion must be reported as unsuccessful'
+    Assert-True ($outcome.DeletedEntryCount -eq 1 -and $outcome.CompletedPaths[0] -eq $files[0].FullName) 'receipt must identify the completed deletion'
+    Assert-True ((Test-Path -LiteralPath $files[1].FullName) -and -not (Test-Path -LiteralPath $files[0].FullName)) 'locked entry survives'
+
+    foreach ($pathCase in @(
+        @{ Path = [IO.Path]::GetPathRoot($fixture); Reason = 'protected root' }
+        @{ Path = [IO.Directory]::GetParent([Environment]::GetFolderPath('UserProfile')).FullName; Reason = 'protected root' }
+        @{ Path = $fixture.Substring(2); Reason = 'absolute' }
+    )) {
+        $item.path = $pathCase.Path
+        $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $partialManifest
+        $preview = & $cleanupScript -ManifestPath $partialManifest
+        $outcome = (Get-Content -Raw -LiteralPath $preview.OutputPath | ConvertFrom-Json).Items[0]
+        Assert-True ($outcome.Status -eq 'Rejected' -and $outcome.Reason.Contains($pathCase.Reason)) 'ambiguous and protected paths must fail before inventory'
+    }
+
     $protectedManifestPath = Join-Path $testRoot 'protected-manifest.json'
     [pscustomobject]@{
         schemaVersion = 1

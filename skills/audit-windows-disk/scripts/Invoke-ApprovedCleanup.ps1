@@ -78,7 +78,7 @@ function Test-ReparseInAncestry {
         if (-not $parentPath -or $parentPath -eq $cursor.FullName) {
             break
         }
-        $cursor = Get-Item -LiteralPath $parentPath -Force -ErrorAction SilentlyContinue
+        $cursor = Get-Item -LiteralPath $parentPath -Force -ErrorAction Stop
     }
     return $false
 }
@@ -86,9 +86,10 @@ function Test-ReparseInAncestry {
 function Test-ProtectedTarget {
     param([Parameter(Mandatory)][string]$Path)
 
-    $candidate = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $absolute = [IO.Path]::GetFullPath($Path)
+    $candidate = $absolute.TrimEnd('\')
     $exactRoots = @(
-        [IO.Path]::GetPathRoot($candidate),
+        [IO.Path]::GetPathRoot($absolute),
         $env:windir,
         $env:ProgramFiles,
         ${env:ProgramFiles(x86)},
@@ -99,7 +100,8 @@ function Test-ProtectedTarget {
     ) | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') }
 
     foreach ($root in $exactRoots) {
-        if ($candidate.Equals($root, [StringComparison]::OrdinalIgnoreCase)) {
+        if ($candidate.Equals($root, [StringComparison]::OrdinalIgnoreCase) -or
+            $root.StartsWith($candidate + '\', [StringComparison]::OrdinalIgnoreCase)) {
             return $true
         }
     }
@@ -215,6 +217,7 @@ try {
         $kind = [string](Get-OptionalProperty -Object $item -Name 'kind' -Default '')
         $status = 'Rejected'
         $reason = $null
+        $deletedCount = 0
         $state = $null
         $measuredBytes = $null
         $lastWriteUtc = $null
@@ -226,9 +229,10 @@ try {
             if ($kind -notin @('file', 'directory')) {
                 throw "Unsupported kind '$kind'."
             }
-            if ([string]::IsNullOrWhiteSpace($path) -or -not [IO.Path]::IsPathRooted($path)) {
+            if ([string]::IsNullOrWhiteSpace($path) -or -not [IO.Path]::IsPathFullyQualified($path)) {
                 throw 'Path must be absolute.'
             }
+            if ($path.Replace('/', '\') -match '^\\\\[?.]\\') { throw 'Use a standard filesystem path.' }
             if ([Management.Automation.WildcardPattern]::ContainsWildcardCharacters($path)) {
                 throw 'Wildcards are not allowed.'
             }
@@ -303,6 +307,7 @@ try {
                     $entry = $state.Entries[$index]
                     if (Test-ReparseInAncestry -Path $entry.Path) { throw 'Entry ancestry changed.' }
                     [DiskAudit.FileIdentity]::DeleteReviewed($entry.Path, $entry.Key, $entry.Directory, $entry.Length, $entry.WriteTime)
+                    $deletedCount++
                 }
                 if (Test-Path -LiteralPath $fullPath) {
                     throw 'Delete returned but the target still exists.'
@@ -311,7 +316,7 @@ try {
                 $reason = 'Exact approved target deleted.'
             }
         } catch {
-            $status = if ($Execute) { 'Failed' } else { 'Rejected' }
+            $status = if ($deletedCount) { 'PartiallyDeleted' } elseif ($Execute) { 'Failed' } else { 'Rejected' }
             $reason = $_.Exception.Message
         }
 
@@ -321,6 +326,10 @@ try {
             Kind = $kind
             Status = $status
             Reason = $reason
+            DeletedEntryCount = $deletedCount
+            CompletedPaths = if ($status -eq 'PartiallyDeleted') {
+                Write-Output -NoEnumerate -InputObject @($state.Entries.GetRange(($state.Entries.Count - $deletedCount), $deletedCount).Path)
+            } else { $null }
             Digest = if ($state) { $state.Digest } else { $null }
             MeasuredLogicalBytes = $measuredBytes
             LastWriteUtc = $lastWriteUtc
@@ -367,5 +376,5 @@ try {
     Mode = $result.Mode
     Deleted = @($results | Where-Object Status -eq 'Deleted').Count
     DryRunReady = @($results | Where-Object Status -eq 'DryRunReady').Count
-    RejectedOrFailed = @($results | Where-Object { $_.Status -in @('Rejected', 'Failed') }).Count
+    RejectedOrFailed = @($results | Where-Object { $_.Status -in @('Rejected', 'Failed', 'PartiallyDeleted') }).Count
 }
