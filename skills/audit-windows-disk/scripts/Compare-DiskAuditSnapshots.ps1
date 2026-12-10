@@ -49,6 +49,21 @@ if (-not $current.Root.Equals($previous.Root, [StringComparison]::OrdinalIgnoreC
     throw "Snapshot roots do not match: '$($current.Root)' and '$($previous.Root)'."
 }
 
+function Get-InventoryCoverage {
+    param($Snapshot)
+
+    $count = $Snapshot.PSObject.Properties['InventoryErrorCount']
+    if ($null -eq $count -or ($count.Value -isnot [long] -and $count.Value -isnot [int]) -or $count.Value -lt 0) {
+        return 'unknown'
+    }
+    if ($count.Value -gt 0) { return 'partial' }
+    return 'complete'
+}
+
+$currentCoverage = Get-InventoryCoverage $current
+$previousCoverage = Get-InventoryCoverage $previous
+$compareTotals = $currentCoverage -eq 'complete' -and $previousCoverage -eq 'complete'
+
 $previousDirectories = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach ($directory in @($previous.Directories)) {
     $previousDirectories[$directory.Path] = $directory
@@ -61,18 +76,18 @@ $directoryChanges = @(
         if (-not $isNew) {
             $previousBytes = [long]$previousDirectories[$directory.Path].LogicalBytes
         }
-        $growth = if (-not $isNew) { [long]$directory.LogicalBytes - $previousBytes }
+        $growth = if ($compareTotals -and -not $isNew) { [long]$directory.LogicalBytes - $previousBytes }
         [pscustomobject]@{
             Path = $directory.Path
             DisplayPath = $directory.DisplayPath
             PreviousLogicalBytes = $previousBytes
             CurrentLogicalBytes = [long]$directory.LogicalBytes
             GrowthBytes = $growth
-            GrowthPercent = if ($previousBytes -gt 0) {
+            GrowthPercent = if ($null -ne $growth -and $previousBytes -gt 0) {
                 [math]::Round(($growth / $previousBytes) * 100, 1)
             } else { $null }
             FirstObserved = $isNew
-            Alert = -not $isNew -and $growth -ge $DirectoryGrowthAlertBytes
+            Alert = $null -ne $growth -and $growth -ge $DirectoryGrowthAlertBytes
         }
     }
 )
@@ -96,7 +111,7 @@ $fileChanges = @(
             PreviousLogicalBytes = $previousBytes
             CurrentLogicalBytes = [long]$file.LogicalBytes
             GrowthBytes = $growth
-            GrowthPercent = if ($previousBytes -gt 0) {
+            GrowthPercent = if ($null -ne $growth -and $previousBytes -gt 0) {
                 [math]::Round(($growth / $previousBytes) * 100, 1)
             } else { $null }
             FirstObserved = $isNew
@@ -118,7 +133,9 @@ $result = [pscustomobject]@{
     CurrentCreatedUtc = $current.CreatedUtc
     PreviousCreatedUtc = $previous.CreatedUtc
     FreeSpaceChangeBytes = $freeGrowth
-    LogicalBytesChange = [long]$current.LogicalBytes - [long]$previous.LogicalBytes
+    CurrentInventoryCoverage = $currentCoverage
+    PreviousInventoryCoverage = $previousCoverage
+    LogicalBytesChange = if ($compareTotals) { [long]$current.LogicalBytes - [long]$previous.LogicalBytes }
     DirectoryAlerts = @(
         $directoryChanges |
             Where-Object Alert |

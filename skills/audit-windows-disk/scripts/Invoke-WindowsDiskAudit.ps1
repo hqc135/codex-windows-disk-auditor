@@ -290,6 +290,8 @@ while ($stack.Count -gt 0) {
     }
 }
 
+# Hashing and allocation failures do not change logical inventory coverage.
+$inventoryErrorCount = $errorCount
 $directoryRows = foreach ($pair in $directoryLogical.GetEnumerator()) {
     $allocatedValue = $null
     if ($directoryAllocated.ContainsKey($pair.Key)) {
@@ -429,6 +431,7 @@ $snapshot = [pscustomobject]@{
     DirectoryCount = $directoryCount
     LogicalBytes = $logicalTotal
     AllocatedBytes = if ($MeasureAllocatedSize) { $allocatedTotal } else { $null }
+    InventoryErrorCount = $inventoryErrorCount
     Producer = 'codex-windows-disk-auditor'
     Directories = $snapshotDirectories
     LargeFiles = @($largeFiles)

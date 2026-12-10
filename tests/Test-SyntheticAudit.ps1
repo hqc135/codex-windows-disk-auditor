@@ -96,6 +96,21 @@ try {
     $newFile = $diff.LargestFileGrowth | Where-Object Path -like '*growth.bin'
     Assert-True ($newFile.FirstObserved -and $null -eq $newFile.GrowthBytes) 'missing baseline means unknown growth'
 
+    $baseline = Get-Content -Raw -LiteralPath $first.SnapshotPath | ConvertFrom-Json
+    Assert-True ($baseline.InventoryErrorCount -eq 0 -and $diff.LogicalBytesChange -eq 3MB) 'complete inventories support aggregate comparison'
+    $baselinePath = Join-Path $output 'coverage-baseline.json'
+    foreach ($coverage in 'partial', 'unknown') {
+        if ($coverage -eq 'partial') { $baseline.InventoryErrorCount = 1 }
+        else { $baseline.PSObject.Properties.Remove('InventoryErrorCount') }
+        $baseline | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $baselinePath
+        $comparisonResult = & $compareScript -CurrentSnapshot $second.SnapshotPath -PreviousSnapshot $baselinePath -DirectoryGrowthAlertBytes 1
+        $coverageReport = Get-Content -LiteralPath $comparisonResult.OutputPath -Raw | ConvertFrom-Json
+        Assert-True ($coverageReport.PreviousInventoryCoverage -eq $coverage -and $null -eq $coverageReport.LogicalBytesChange) 'missing or partial coverage must qualify aggregate growth'
+        Assert-True ($coverageReport.DirectoryAlerts.Count -eq 0 -and $null -eq $coverageReport.LargestDirectoryGrowth[0].GrowthBytes) 'unverified aggregates must not alert'
+        $matchedFile = $coverageReport.LargestFileGrowth | Where-Object Path -like '*duplicate-a.bin'
+        Assert-True ($null -ne $matchedFile.GrowthBytes -and $matchedFile.GrowthBytes -eq 0) 'directly observed file sizes remain comparable'
+    }
+
     $future = Get-Content -Raw -LiteralPath $second.SnapshotPath | ConvertFrom-Json
     $future.CreatedUtc = [DateTime]::UtcNow.AddDays(1).ToString('o')
     $future | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $history 'snapshot-future.json')

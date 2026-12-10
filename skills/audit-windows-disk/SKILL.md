@@ -64,9 +64,11 @@ Read `references/windows-storage.md` when interpreting Windows-specific stores. 
 Use a dedicated history directory. Report owned snapshots older than 12 months for explicit cleanup approval. Leave unrelated and unverified history files alone. Label missing baselines as first observed, and disclose skipped links, errors and partial coverage. Alert on:
 
 - less than 30 GiB free;
-- a directory growing by more than 2 GiB;
+- a directory growing by more than 2 GiB when both logical inventories completed without recorded enumeration errors;
 - a file growing by more than 1 GiB;
 - a cache growing by more than 100 percent;
 - a new large VHDX, model, repair snapshot, or crash artifact.
 
 Perform enhanced checks in March, June, September, and December. If the host is busy or permissions are insufficient, reduce intensity, record the coverage gap, and do not bypass security controls.
+
+For partial inventories or older snapshots with unknown coverage, report aggregate growth as unavailable. Individual files observed in both scans and volume free-space readings remain comparable.
